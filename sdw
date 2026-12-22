@@ -1,0 +1,197 @@
+ sdw (DFIR / Incident Response)
+Scenario
+
+An employee was targeted by a vishing (voice phishing) call. The goal is to investigate the call and what happened after it.
+
+Machine	IP	Role
+Ops Box (Kali)	13.60.48.163 (public)	Analyst machine
+Workstation (Windows)	176.16.43.31	Compromised host
+Splunk Enterprise	176.16.43.32:8000	SIEM
+
+Lab passwords are replaced with <PASSWORD>.
+
+Access
+bash
+xfreerdp /v:176.16.43.31 /u:administrator /p:'<PASSWORD>' /cert:ignore +clipboard /dynamic-resolution /drive:share,/tmp
+
+Splunk: http://176.16.43.32:8000, user , time range All time.
+
+Attack chain
+Vishing call to the victim.
+Victim downloads AnyDesk (remote control).
+Attacker runs whoami through PowerShell.
+A PowerShell script installs AutoIt and downloads script.a3x from 172.16.92.216:81.
+A second script installs Python and drops key.py.
+Persistence through a Run registry key.
+AutoIt3_x64.exe injects code into notepad.exe, which connects to 172.16.92.216:13435.
+key.py references a webhook.site URL for captured data.
+
+The call_mp3 recording was not analysed in this writeup.
+
+Q1. MITRE sub-technique used to trick the victim
+
+Answer: T1566.004 (Phishing: Spearphishing Voice)
+
+Based on the lab description, which states a vishing attack.
+
+Q2. SHA-256 of the remote control program
+powershell
+dir C:\Users\Administrator\Downloads
+-a----   7/8/2025   2:32 PM     7904576 AnyDesk.exe
+-a----   7/7/2025   1:19 PM   188780544 splunkforwarder-9.4.1-e3bdab203ac8-windows-x64.msi
+powershell
+(Get-FileHash .\AnyDesk.exe -Algorithm SHA256).Hash
+9D401DE6AC21FF0203B106EDC92CE190CA5012175E4E3AADC4A8DD53AECFD97C
+
+Answer: 9D401DE6AC21FF0203B106EDC92CE190CA5012175E4E3AADC4A8DD53AECFD97C
+
+Q3. First PowerShell command executed by the attacker
+spl
+index=* source="*PowerShell*" EventCode=4104 earliest="07/08/2025:00:00:00"
+| table _time host UserID ScriptBlockText
+| sort 0 _time
+
+The Windows PowerShell event at 2026-12-20 14:37:27 shows how the process was launched:
+
+HostApplication=powershell -c 'whoami'
+
+Answer: powershell -c 'whoami'
+
+Q4. SHA-256 of the executable used to run the script
+powershell
+(Get-FileHash C:\Temp\test\AutoIt3_x64.exe -Algorithm SHA256).Hash
+92C6531A09180FAE8B2AAE7384B4CEA9986762F0C271B35DA09B4D0E733F9F45
+
+Answer: 92C6531A09180FAE8B2AAE7384B4CEA9986762F0C271B35DA09B4D0E733F9F45
+
+What the Splunk script blocks showed
+Time (Splunk)	Activity
+2026-12-20 14:43:00	Downloads AutoIt, then http://172.16.92.216:81/script.a3x to C:\Temp\test\
+2026-12-20 14:52:54	Installs Python 3.13.5 with Pillow sounddevice pynput requests, writes and runs C:\Temp\test\key.py
+Q5. Registry key used for persistence
+powershell
+Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run
+dqhdzdjz           : "C:\temp\test\script.a3x"
+org.openvpn.client : C:\Program Files\OpenVPN Connect\OpenVPNConnect.exe --opened-at-login --minimize
+
+Answer: HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run
+
+Q6. MITRE sub-technique used to replace memory contents
+
+Answer: T1055.012 (Process Injection: Process Hollowing)
+
+Based on the wording of the question and the child process seen in Q7.
+
+Q7. Legitimate process targeted for injection
+
+Warning: this step executes the malware. Do it only inside the isolated lab VM.
+
+powershell
+$p = Start-Process C:\Temp\test\AutoIt3_x64.exe -ArgumentList 'C:\temp\test\script.a3x' -PassThru
+Start-Sleep 5
+Get-CimInstance Win32_Process -Filter "ParentProcessId=$($p.Id)" | Format-List Name, ProcessId, CommandLine
+Name        : notepad.exe
+ProcessId   : 6736
+CommandLine : notepad.exe
+
+Answer: notepad.exe
+
+Stop the processes afterwards:
+
+powershell
+Stop-Process -Id 6736, $p.Id -Force -ErrorAction SilentlyContinue
+Q8. Hex value referencing the Windows library for C2
+
+With the malware running again ($p and $n below), search the injected process memory:
+
+powershell
+Add-Type -Namespace W -Name M -MemberDefinition @'
+public struct MBI { public IntPtr Base; public IntPtr AllocBase; public uint AllocProtect; public IntPtr Size; public uint State; public uint Protect; public uint Type; }
+[DllImport("kernel32.dll")] public static extern IntPtr OpenProcess(uint a, bool i, int id);
+[DllImport("kernel32.dll")] public static extern IntPtr VirtualQueryEx(IntPtr h, IntPtr a, out MBI m, IntPtr l);
+[DllImport("kernel32.dll")] public static extern bool ReadProcessMemory(IntPtr h, IntPtr a, byte[] b, IntPtr s, out IntPtr r);
+'@
+
+$p = Start-Process C:\Temp\test\AutoIt3_x64.exe -ArgumentList 'C:\temp\test\script.a3x' -PassThru
+Start-Sleep 5
+$n = Get-CimInstance Win32_Process -Filter "ParentProcessId=$($p.Id)"
+$h = [W.M]::OpenProcess(0x410, $false, $n.ProcessId)
+$a = [int64]0; $m = New-Object W.M+MBI; $r = [IntPtr]::Zero
+$len = [IntPtr][Runtime.InteropServices.Marshal]::SizeOf([type]'W.M+MBI')
+
+while ([W.M]::VirtualQueryEx($h, [IntPtr]$a, [ref]$m, $len) -ne [IntPtr]::Zero) {
+  if ($m.State -eq 0x1000 -and $m.Type -eq 0x20000 -and ($m.Protect -band 0xF0) -and [int64]$m.Size -lt 10MB) {
+    $buf = New-Object byte[] ([int64]$m.Size)
+    [void][W.M]::ReadProcessMemory($h, $m.Base, $buf, $m.Size, [ref]$r)
+    $s = [Text.Encoding]::GetEncoding(28591).GetString($buf)
+    foreach ($x in [regex]::Matches($s, 'ws2_')) {
+      $from = [Math]::Max(0, $x.Index - 16)
+      [BitConverter]::ToString($buf, $from, [Math]::Min(32, $buf.Length - $from))
+    }
+  }
+  $a = [int64]$m.Base + [int64]$m.Size
+}
+Stop-Process -Id $n.ProcessId, $p.Id -Force
+00-00-50-FF-55-08-48-C7-C0-6C-6C-00-00-50-48-B8-77-73-32-5F-33-32-2E-64-50-48-89-E1-48-83-EC-28
+48 C7 C0 6C 6C 00 00            mov rax, 0x6C6C               ; "ll"
+50                              push rax
+48 B8 77 73 32 5F 33 32 2E 64   mov rax, 0x642E32335F327377   ; "ws2_32.d"
+50                              push rax
+48 89 E1                        mov rcx, rsp                  ; "ws2_32.dll"
+
+Answer: 0x642E32335F327377
+
+Q9. Hardcoded port
+powershell
+Get-NetTCPConnection -OwningProcess $n.ProcessId | Format-List RemoteAddress, RemotePort, State
+RemoteAddress : 172.16.92.216
+RemotePort    : 13435
+State         : SynSent
+
+Answer: 13435
+
+Q10. Hardcoded IP
+
+Same output as Q9.
+
+Answer: 172.16.92.216
+
+Q11. MITRE technique used to collect system information
+
+Answer: T1082 (System Information Discovery)
+
+Based on the wording of the question. No matching command was confirmed in the logs.
+
+Q12. Webhook URL used to send captured data
+
+Decode key.py without executing its payload (exec is removed):
+
+powershell
+@'
+import re
+data = open(r'C:\Temp\test\key.py', 'rb').read()
+b = re.search(rb"b='(.*?)'\.encode\(\)", data, re.S).group(1)
+out = ''.join(chr(((h<<6&64|c&63)+22)%133+10) for h,c in zip(b[1::2], b[2::2]))
+open(r'C:\Temp\test\decoded.txt', 'w', encoding='utf-8').write(out)
+for u in re.findall(r'https?://[^\s\'"]+', out):
+    print(len(u), u)
+'@ | C:\Temp\Python313\python.exe -
+57 https://webhook.site/1f5f6fe5-ab4a-42a4-9656-c23a9f8e0eb1
+
+Answer: https://webhook.site/1f5f6fe5-ab4a-42a4-9656-c23a9f8e0eb1
+
+Indicators of compromise
+Type	Value
+Remote tool	AnyDesk.exe (SHA-256 in Q2)
+Script runner	C:\Temp\test\AutoIt3_x64.exe (SHA-256 in Q4)
+Malicious scripts	C:\Temp\test\script.a3x, C:\Temp\test\key.py
+Persistence	HKCU\...\Run, value dqhdzdjz
+Injected process	notepad.exe
+Download server	http://172.16.92.216:81/
+C2	172.16.92.216:13435
+Exfiltration URL	https://webhook.site/1f5f6fe5-ab4a-42a4-9656-c23a9f8e0eb1
+Lessons learned
+The HostApplication field can show a full command line that the script block does not.
+Length hints help to check an answer, but do not prove it.
+When a compiled script cannot be decompiled, the memory of the running process can reveal its behaviour.
+Splunk event dates and workstation file dates did not match, so the timeline should be read with care.
