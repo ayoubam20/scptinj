@@ -1,0 +1,185 @@
+cdl (DFIR / Incident Response)
+Scenario
+
+EFIECS suffered a breach that began with a single USB drive and ended with complete domain compromise. The goal is to reconstruct the attack chain from the Splunk logs and network captures.
+
+Machine	Role
+DWS (Windows)	Compromised workstation
+DC01 (Windows Server)	Domain Controller, domain efiecs.corp
+Splunk (port 8000)	SIEM, index splunky
+
+Lab passwords are replaced with <PASSWORD>.
+
+Access
+bash
+xfreerdp /v:<DWS_IP> /u:administrator /p:'<PASSWORD>' /cert:ignore +clipboard /dynamic-resolution /drive:share,/tmp
+xfreerdp /v:<DC_IP>  /u:administrator /p:'<PASSWORD>' /cert:ignore +clipboard /dynamic-resolution
+
+Splunk: http://<SPLUNK_IP>:8000, user s, time range All time. Captures (DWS and DC): C:\Program Files\Wireshark\capture.pcap
+
+Attack chain
+A malicious USB device gives access to DWS.
+The malware connects to the C2 at 172.16.237.64:8352 as EFIECS\kclinsy.
+The attacker runs whoami /all, then lists the Domain Admins.
+PowerView finds the writable share Backups on the DC.
+A shortcut is placed on the share to capture an NTLM hash.
+SharpHound collects Active Directory data.
+Rubeus Kerberoasts svc_mssql.
+A Silver Ticket gives administrator access to MSSQL.
+xp_cmdshell is enabled and the loader is executed.
+Mimikatz performs DCSync to get the Administrator hash.
+
+The queries below are investigation aids. Except for Q2, they are suggestions and were not run while writing this file.
+
+Q1. Initial access technique
+
+Answer: A. Malicious USB device
+
+MITRE: T1091 (Replication Through Removable Media).
+
+Q2. Splunk query used to identify the initial access technique
+spl
+index="splunky" DriveType=Removable
+
+Answer: index="splunky" DriveType=Removable
+
+Q3. MD5 of the initial malicious executable
+spl
+index="splunky" EventCode=1
+| table _time host Image CommandLine Hashes
+| sort 0 _time
+
+Answer: 12B1CB6BBD81B6B57D17C7866EE1372A
+
+Q4. C2 IP address and port
+spl
+index="splunky" EventCode=3
+| stats count min(_time) as first by Image DestinationIp DestinationPort
+| sort first
+
+Answer: 172.16.237.64:8352
+
+Q5. First compromised user
+
+Answer: EFIECS\kclinsy
+
+Q6. First command executed by the attacker
+
+Answer: whoami /all
+
+Q7. Enumeration after the first command
+
+Answer: D. Lists all members of the Domain Admins group
+
+Q8. Tool uploaded for share enumeration
+
+Answer: powerview.ps1
+
+Q9. Writable share found on the DC
+spl
+index="splunky" (EventCode=5140 OR EventCode=5145)
+| table _time Account_Name Source_Address Share_Name Relative_Target_Name Accesses
+| sort 0 _time
+
+Answer: Backups
+
+Q10. MD5 of the second file written to the share
+powershell
+& "C:\Program Files\Wireshark\tshark.exe" -r "C:\Program Files\Wireshark\capture.pcap" --export-objects "smb,C:\Temp\smb"
+Get-ChildItem C:\Temp\smb | Get-FileHash -Algorithm MD5
+
+Answer: 76b5c5b86815f9581d8fd0f95fb9782b
+
+Q11. Purpose of the shortcut on the share
+
+Answer: A. Capture an NTLM hash via icon lookup
+
+MITRE: T1187 (Forced Authentication).
+
+Q12. Tool used to collect AD information
+
+Answer: SharpHound.exe
+
+Q13. File containing the collected data
+
+Answer: 20260129185335_BloodHound.zip
+
+Q14. Kerberoasting tool
+
+Answer: Rubeus.exe
+
+Q15. Kerberoasted service account
+spl
+index="splunky" EventCode=4769 Ticket_Encryption_Type=0x17 Service_Name!="*$"
+| table _time Account_Name Service_Name Client_Address
+
+Answer: EFIECS\svc_mssql
+
+Q16. SPN of the service account
+powershell
+setspn -L svc_mssql
+
+Answer: MSSQLSvc/DWS.efiecs.corp:1433
+
+Q17. Lateral movement technique to svc_mssql
+
+Answer: A. Crafting a Silver Ticket
+
+MITRE: T1558.002 (Silver Ticket).
+
+Q18. SQL Server feature enabled
+
+Answer: xp_cmdshell
+
+Q19. MD5 of the loader
+
+Answer: 12B1CB6BBD81B6B57D17C7866EE1372A
+
+This is the same hash as in Q3.
+
+Q20. XOR key used to decode the shellcode
+
+Answer: 0x55
+
+Q21. Windows API used for callback injection
+
+Answer: EnumSystemLocalesA
+
+Q22. Technique used to compromise the DC
+
+Answer: B. DCSync attack
+
+MITRE: T1003.006 (DCSync).
+
+Q23. DCSync command
+
+Answer:
+
+cmd
+"C:\Users\svc_mssql\AppData\local\temp\mimikatz.exe" "lsadump::dcsync /domain:efiecs.corp /dc:DC01.efiecs.corp /user:Administrator" exit
+Q24. Why svc_mssql was dangerous
+
+Answer: A. Kerberoastable (has SPN)
+
+Q25. Mitigation after krbtgt hash compromise
+
+Answer: C. Reset the krbtgt account password twice
+
+Allow AD replication and the maximum TGT lifetime (10 hours by default) to pass between the two resets.
+
+Indicators of compromise
+Type	Value
+Malicious executable / loader (MD5)	12B1CB6BBD81B6B57D17C7866EE1372A
+Second file on the share (MD5)	76b5c5b86815f9581d8fd0f95fb9782b
+C2	172.16.237.64:8352
+Compromised accounts	EFIECS\kclinsy, EFIECS\svc_mssql
+Tools	powerview.ps1, SharpHound.exe, Rubeus.exe, mimikatz.exe
+Collected data	20260129185335_BloodHound.zip
+Abused share	Backups
+Lessons learned
+Block or control removable media on workstations.
+Limit write access on shares and watch for new shortcut files.
+Use gMSA or long random passwords for service accounts.
+Review delegation settings regularly.
+Disable xp_cmdshell and alert when it is enabled.
+Alert on directory replication requests from hosts that are not Domain Controllers.
