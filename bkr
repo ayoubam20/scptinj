@@ -1,0 +1,389 @@
+Bkr Lab
+
+Scope: CyberLab  incident response lab. Two incidents investigated:
+
+Incident 1: Tomcat Manager compromise on Linux server → privilege escalation → MSSQL pivot → DCSync.
+Incident 2: Phishing email → Cobalt Strike beacon on workstation → UAC bypass → credential dumping → lateral movement to RP server.
+
+Legend for answer status:
+
+✅ Confirmed correct — accepted by the platform.
+❌ Confirmed incorrect — rejected by the platform.
+❓ Unverified — not submitted, or submitted after attempts ran out; based on log evidence but not platform-confirmed.
+Incident 1 — Tomcat / Linux / MSSQL
+Q1 — Attacker IP for Tomcat Manager brute force
+
+Status: ✅ Correct — 16.171.137.21
+
+Query:
+
+spl
+index=buckler-zeek "/manager" 401
+| rex field=_raw "\"id\.orig_h\"\s*:\s*\"(?<src_json>[^\"]+)\""
+| stats count min(_time) as first max(_time) as last by src_json
+
+Result: 16.171.137.21 — 230 failed requests, 15:06–15:23. (46.193.66.191 had only 15, treated as noise.)
+
+Q2 — Failed login attempts before attacker succeeded
+
+Status: ❌ Rejected after multiple attempts (200, 203, 207, 214, 222, 206, 134 all tried/considered). Never confirmed.
+
+Key queries used:
+
+spl
+index=buckler-zeek sourcetype="bro:http:json" "/manager"
+| spath
+| eval code=mvindex(status_code,0), user=mvindex(username,0), src=mvindex('id.orig_h',0)
+| eventstats min(eval(if(code=200 AND like(user,"%tomcat%"), _time, null()))) as success
+| where code=401 AND _time<success
+| stats count as all count(user) as with_creds by src
+
+Findings:
+
+16.171.137.21: 207 total 401s before its first success (200 Hydra + 7 manual Firefox), 203–214 with credentials depending on filter.
+46.193.66.191: 15 more 401s before its own earlier success at 15:18:48.
+Totals tried: all-IPs-all-401 = 222; all-IPs-with-creds = 214; attacker-only = 207; attacker-with-creds = 203.
+Tomcat's own catalina.out showed 134 LockOutRealm "locked user" warnings (a different counting method, also rejected implicitly — never submitted after prior attempts ran out).
+No value was ever accepted. If retrying this lab, verify directly against the raw Tomcat localhost_access_log for the exact answer, or ask the instructor what definition of "failed attempt" is expected.
+Q3 — Credentials used to authenticate to Tomcat Manager
+
+Status: ✅ Correct — tomcat:s3cret
+
+Query:
+
+spl
+index=buckler-zeek "/manager" "16.171.137.21"
+| spath
+| eval status=tonumber(mvindex(status_code,0)), user=mvindex(username,0), pass=mvindex(password,0)
+| where status=200
+| table _time user pass uri
+
+First successful login (15:22:03.816) showed user=tomcat, pass=s3cret.
+
+Q4 — First malicious WAR file name
+
+Status: ✅ Correct — 4YX8iWpKiJ.war
+
+Derived from the first /manager/html/upload?path=4YX8iWpKiJ request at 15:22:03.881, immediately followed by an undeploy of the same path (Metasploit tomcat_mgr_upload pattern).
+
+Q5 — Time attacker escalated to root on Linux
+
+Status: ✅ Correct — 15:26:33
+
+Key evidence (from /var/log/auth.log):
+
+Feb 20 15:26:33 ip-172-16-237-195 su: (to root) tomcat on none
+Feb 20 15:26:33 ip-172-16-237-195 su: pam_unix(su-l:session): session opened for user root(uid=0) by (uid=998)
+
+tomcat (uid 998) became root via su, with no terminal (on none) — consistent with a reverse-shell session.
+
+Q6 — Suspicious persistence binary (full path)
+
+Status: ✅ Correct — /opt/tomcat/latest/confi
+
+Found via root's crontab:
+
+bash
+cat /var/spool/cron/crontabs/root
+# */2 * * * * /opt/tomcat/latest/confi
+Q7 — Cron schedule for the binary
+
+Status: ✅ Correct — */2 * * * *
+
+Q8 — MD5 hash of the malicious binary
+
+Status: ✅ Correct — baf151c11226b1cd37bbe0beb3243473
+
+bash
+md5sum /opt/tomcat/latest/confi
+Q9 — Malware family (static analysis, multiple choice)
+
+Status: ✅ Correct — C. Rekoobe
+
+Commands:
+
+bash
+f=/opt/tomcat/latest/confi
+file $f
+strings -a -n 5 $f | head -150
+readelf -Ws $f | grep UND
+
+Key evidence: symbol rekoobe.c (debug info, not stripped), functions handle_shell, perform_handshake, masquerade, forkpty, execl, AES/HMAC crypto imports (AES_cbc_encrypt, HMAC, EVP_sha1), string 16.171.137.21.
+
+Q10 — C2 IP and port for the ELF binary
+
+Status: ✅ Correct — 16.171.137.21:80
+
+Evidence:
+
+Disassembly: mov $0x50,%edi; call htons@plt → port 0x50 = 80.
+Zeek: 176.16.43.223 → 16.171.137.21:80, 95,095 connections starting 15:28:58 (one second after confi was first executed with root, at 15:28:57).
+Ruled out 16.171.137.21:9001 — that was only the HTTP download server for the binary (GET /rk, served via curl, matching MD5 baf151c11226b1cd37bbe0beb3243473), not the C2 channel the running implant beacons to.
+Q11 — Git repository with sensitive config data
+
+Status: ✅ Correct — /home/ubuntu/springboot
+
+bash
+find / -type d -name ".git" 2>/dev/null
+Q12 — Database credentials in repo config files
+
+Status: ✅ Correct — sa:P@xxw0rd!
+
+Found in git history (git log --all -p), not the current file (which had been changed to root:root):
+
+-    username: sa
+-    password: P@xxw0rd!
++    username: root
++    password: root
+Q13 — First OS command via xp_cmdshell
+
+Status: ✅ Correct — hostname
+
+Query (Splunk):
+
+spl
+index=buckler-windows "sqlservr.exe" "cmd.exe"
+| sort 0 _time
+| table _time host EventCode parent cmd
+
+First event: 15:36:08, cmd.exe /c hostname. (Subsequent events were base64 PowerShell reverse shells to 16.171.137.21:9002.)
+
+Q14 — Suspicious scheduled task name on MSSQL server
+
+Status: ✅ Correct — WindowsUpdate
+
+schtasks.exe /create /tn WindowsUpdate /tr "powershell -e ..." /sc hourly /mo 2 /f
+
+Created at 15:59:53; task action decodes to a PowerShell reverse-shell client to 16.171.137.21:9002.
+
+Q15 — C2 IP and port for the Windows implant on MSSQL
+
+Status: ✅ Correct — 16.171.137.21:9002
+
+Confirmed by both the decoded PowerShell payload (TCPClient("16.171.137.21",9002)) and Zeek (176.16.43.224 → 16.171.137.21:9002, 4 connections starting 15:37:58, matching the first powershell -e execution).
+
+Q16 — MITRE ATT&CK mapping for Incident 1
+
+Status: ❌ Rejected (multiple attempts). Never confirmed.
+
+Options tried:
+
+A, B, D, E, G, H, I, J, K, L, N, O — rejected
+A, D, E, G, H, I, J, K, L, O (removed B) — rejected
+
+Techniques with strong log evidence (regardless of final grading):
+
+A — T1110.001 Brute Force (Hydra against Tomcat Manager)
+D — T1505.003 Web Shell (malicious WAR upload)
+E — T1059.004 Unix Shell (reverse shell on Linux)
+G — T1548 Abuse Elevation Control Mechanism (su tomcat→root)
+H — T1053.003 Scheduled Task/Job: Cron (confi persistence)
+I — T1552.001 Credentials in Files (git history sa:P@xxw0rd!)
+J — T1213 Data from Information Repositories (reading the springboot repo — cat application.yml, git diff)
+K — T1505.001 SQL Stored Procedures (xp_cmdshell)
+L — T1053.005 Scheduled Task (WindowsUpdate task on MSSQL)
+O — T1095 Non-Application Layer Protocol (raw TCP C2 on port 80, not real HTTP)
+
+Options excluded: B (Exploit Public-Facing App — access was via valid/guessed credentials, not a Tomcat vulnerability), C (Spearphishing — belongs to Incident 2), F (DCSync — belongs to Incident 2), M (WinRM — not observed in Incident 1), N (Web Protocols — C2 traffic was raw TCP on port 80, not real HTTP).
+
+If retrying: the correct combination was never found. Worth trying A, D, E, G, H, I, J, K, L, O or A, D, E, G, H, I, J, K, L, N, O again, or asking the instructor directly.
+
+Incident 2 — Phishing / Workstation / RP Server
+Q17 — Phishing email sender and recipient
+
+Status: ✅ Correct — syndra.vald@cybercorp.local, joe.nashville@cybercorp.local
+
+From email headers (From: / To:). Note: X-MS-Exchange-Organization-AuthAs: Anonymous suggests the sender address was spoofed.
+
+Q18 — Actual originating IP (from headers)
+
+Status: ✅ Correct — 172.16.237.133
+
+Bottom-most Received: header (earliest hop):
+
+Received: from ip-172-16-92-178.eu-north-1.compute.internal (172.16.237.133)
+ by OPS.cybercorp.local (172.16.237.218) ... via Frontend Transport
+Q19 — Attachment type and filename
+
+Status: ✅ Correct — Document.docm
+
+Content-Type: application/vnd.ms-word.document.macroenabled.12
+Content-Disposition: attachment; filename="Document.docm"
+Q20 — Parent/child process after opening attachment
+
+Status: ✅ Correct — WINWORD.EXE, rundll32.exe
+
+Query:
+
+spl
+index=buckler-windows (EventCode=4688 OR EventCode=1) "WINWORD.EXE"
+| table _time ComputerName parent child cmd
+
+At 11:48:36, WINWORD.EXE → C:\Windows\SysWOW64\rundll32.exe with no arguments (classic malicious-macro injection pattern), 40 seconds after the phishing email arrived.
+
+Q21 — C2 IP:port for the beacon process
+
+Status: ✅ Correct — 13.60.162.104:80
+
+Query:
+
+spl
+index=buckler-windows EventCode=3 "rundll32.exe"
+| stats count min(_time) as first by host, Image, DestinationIp, DestinationPort
+
+45,897 connections to 13.60.162.104:80 starting 13:17:38.
+
+Q22 — C2 framework used (multiple choice)
+
+Status: ✅ Correct — C. Cobalt Strike
+
+Evidence (Zeek HTTP): URIs /submit.php (POST), /pixel.gif, /updates.rss, /j.ad, /activity, /load — all default Cobalt Strike Malleable C2 profile paths. Rotating old-IE user agents is also a CS default-profile behavior.
+
+Q23 — UAC bypass binary and registry key
+
+Status: ✅ Correct — fodhelper.exe, HKCU\Software\Classes\ms-settings\shell\open\command
+
+Evidence:
+
+12:58:17  reg add HKCU\Software\Classes\ms-settings\shell\open\command /d "...\beacon_x64.exe" /f
+12:59:15  reg add ... /v DelegateExecute /t REG_SZ /f
+12:59:22  cmd.exe /C fodhelper.exe
+13:05:28  reg delete HKCU\Software\Classes\ms-settings /f   (cleanup)
+Q24 — Account whose password was forcibly reset
+
+Status: ✅ Correct — backup.svc
+
+Query:
+
+spl
+index=buckler-windows EventCode=4724
+| table _time actor target
+
+joe.nashville → backup.svc at 12:21:24.
+
+Q25 — Exact time of the password change
+
+Status: ✅ Correct — 12:21:24
+
+Q26 — Event ID + GUID confirming DCSync
+
+Status: ✅ Correct — 4662, 1131f6ad-9c07-11d1-f79f-00c04fc2dcd2
+
+1131f6ad-... = DS-Replication-Get-Changes-All (grants ability to replicate secrets/password hashes — the actual DCSync-enabling right).
+
+Q27 — Account that performed DCSync, and time
+
+Status: ✅ Correct — backup.svc, 12:37:40
+
+(A second DCSync by Administrator at 13:22:38 was also observed but not the answer asked for.)
+
+Q28 — Account used to authenticate to RP.digitalcorp.local from outside its domain
+
+Status: ✅ Correct — fsp.user
+
+Logon from CYBERCORP.LOCAL domain onto the digitalcorp.local-hosted RP server at 13:23:52 (41 logons) — likely a Foreign Security Principal account tied to a cross-domain trust.
+
+Q29 — First three commands run on RP server
+
+Status: ✅ Correct — hostname, net localgroup administrators, net group "Domain Admins" /domain
+
+(Had to filter out Splunk Universal Forwarder noise first; real attacker activity began at 13:51:22 under cmd.exe, right after the Administrator logon.)
+
+Q30 — Bytes exfiltrated via largest C2 POST request
+
+Status: ✅ Correct — 147572 bytes
+
+176.16.43.226 → 13.60.162.104:80  /submit.php?id=1211746324  147572 bytes  (12:04:38)
+
+Note: this POST originated from the workstation, not RP server directly — the lab appears to attribute this exfiltration to the RP server scenario regardless.
+
+Q31 — Two internal machines that communicated with the Cobalt Strike C2
+
+Status: ❌ Rejected on every attempt across two lab resets. Never confirmed.
+
+All combinations tried:
+
+176.16.43.226, 176.16.43.221 (pre-reset IPs)
+176.16.43.221, 176.16.43.222
+176.16.45.163, 176.16.43.140 (post-reset IPs, tried twice, same query result both times)
+176.16.43.140, 176.16.43.141
+
+Strongest evidence (post-reset), confirmed via 3 independent sources (bro:conn:json, bro:http:json /submit.php, and direct ipconfig on the live workstation):
+
+spl
+index=buckler-zeek sourcetype="bro:conn:json" "13.60.162.104"
+| spath
+| eval src=mvindex('id.orig_h',0), dst=mvindex('id.resp_h',0)
+| where dst="13.60.162.104"
+| stats count min(_time) as first by src
+
+Result: 176.16.45.163 (Workstation, confirmed by ipconfig on that host) and 176.16.43.140 (DC CYBER, confirmed by lab's own network diagram and Sysmon SourceHostname=CYBER.cybercorp.local).
+
+This answer was rejected both times it was submitted. If retrying: this is the pair with by far the best evidence; the rejection is unexplained — possibly a platform/answer-key issue. Contact support/instructor with this evidence if it fails again.
+
+Q32 — Tool used to hide tracks (multiple choice)
+
+Status: ✅ Correct — B. wevtutil
+
+wevtutil.exe cl Security
+wevtutil.exe cl System
+wevtutil.exe cl Application
+wevtutil.exe cl "Windows PowerShell"
+wevtutil.exe cl Microsoft-Windows-PowerShell/Admin
+wevtutil.exe cl Microsoft-Windows-PowerShell/Operational
+
+Executed on RP server at 11:31:52 (also seen clearing Sysmon log on another host).
+
+Q33 — MITRE ATT&CK mapping for Incident 2
+
+Status: ❌ Rejected on every attempt, including after a lab reset with the exact same option set. Never confirmed.
+
+Combination tried (twice, both rejected):
+
+A, B, C, D, E, F, G, H, J, K, M, N
+
+(i.e. excluding I — Brute Force, and L — Web Shell, which belong to Incident 1)
+
+Evidence supporting each included option:
+
+A — T1566.001 Phishing (malicious Document.docm email)
+B — T1204.002 User Execution (victim opened the attachment)
+C — T1059.003 Windows Command Shell (beacon → cmd.exe /C ...)
+D — T1071.001 Web Protocols (Cobalt Strike HTTP C2 on port 80)
+E — T1053.005 Scheduled Task (WindowsUpdate task created by beacon at 12:47:32 on WS)
+F — T1548.002 Bypass UAC (fodhelper.exe)
+G — T1098 Account Manipulation (reset of backup.svc password)
+H — T1003.006 DCSync
+J — T1021.006 WinRM (wsmprovhost.exe spawned on OPS at 12:37:09; Zeek traffic to ops:5985)
+K — T1078.002 Valid Accounts: Domain Accounts (backup.svc, fsp.user)
+M — T1041 Exfiltration Over C2 Channel (confirmed: the 147,572-byte POST in Q30 came from 176.16.45.163, the Incident-2 workstation, via /submit.php — same C2 channel as the beacon, so T1041 applies)
+N — T1070.001 Indicator Removal: Clear Windows Event Logs (wevtutil cl, Q32)
+
+This exact combination was rejected twice (once before a reset, once after, with identical supporting evidence both times). The rejection is unexplained. If retrying: this is the best-evidence combination found; consider contacting support/instructor, as the repeated rejection of an evidence-backed, unchanged answer suggests a possible answer-key or grading issue rather than an analysis error.
+
+Key IOCs Summary
+Type	Value
+Incident 1 attacker IP	16.171.137.21
+Incident 1 Linux implant (Rekoobe) MD5	baf151c11226b1cd37bbe0beb3243473
+Incident 1 C2 (Linux implant)	16.171.137.21:80
+Incident 1 WAR download server	16.171.137.21:9001 (/rk)
+Incident 1 Windows/MSSQL reverse shell C2	16.171.137.21:9002
+Incident 1 persistence	/opt/tomcat/latest/confi via root cron */2 * * * *
+Incident 1 leaked DB creds	sa:P@xxw0rd! (git history)
+Incident 2 phishing sender (spoofed)	syndra.vald@cybercorp.local
+Incident 2 true originating IP	172.16.237.133
+Incident 2 malicious attachment	Document.docm
+Incident 2 C2 (Cobalt Strike)	13.60.162.104:80
+Incident 2 UAC bypass	fodhelper.exe via HKCU\Software\Classes\ms-settings\...
+Incident 2 reset account	backup.svc (12:21:24)
+Incident 2 DCSync account/time	backup.svc / 12:37:40 (also Administrator / 13:22:38)
+Incident 2 cross-domain account	fsp.user
+Incident 2 largest exfil POST	147,572 bytes via /submit.php from workstation
+Incident 2 log-clearing tool	wevtutil.exe cl ...
+Open Items / Unresolved Questions
+Q2 (Incident 1 failed-login count) — no accepted value found (200, 203, 207, 214, 222 all rejected).
+Q16 (Incident 1 ATT&CK mapping) — no accepted combination found.
+Q31 (Incident 2 — two machines to C2) — best-evidence answer 176.16.45.163, 176.16.43.140 rejected twice with strong, cross-validated evidence.
+Q33 (Incident 2 ATT&CK mapping) — same evidence-backed answer rejected twice, including after a full lab reset.
+
+Recommendation: For items 3 and 4 in particular, the repeated rejection of an unchanged, well-evidenced answer across a lab reset suggests contacting the instructor/support with this writeup rather than continuing to guess, since further attempts could not be based on new evidence.
